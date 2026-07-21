@@ -94,19 +94,82 @@ python -m pytest test_rrg.py -v
 
 ---
 
+## PIT 資料層設計（2026-07-21）
+
+### 宇宙建構（存活者偏誤最小化）
+
+```
+宇宙 = TaiwanStockInfo (當前上市 TWSE) + TaiwanStockDelisting (2022起下市)
+上市代理日 = TaiwanStockPrice 最早有資料日（非真正 IPO 日；代理誤差 ≤ 幾個交易日）
+下市日 = TaiwanStockDelisting.date（2001 起，免費層）
+PIT 成分過濾: 某日只納入 listing_proxy <= date 且 delisting_date > date 的股
+宇宙總數 (2026-07-21): 1293 支（現存 1232 + 下市 61）
+```
+
+### 族群指數設計（P1-1、P1-2 修正）
+
+**P1-1 — 等權報酬（不是價格水平）**
+```python
+# build_sector_index() 核心邏輯
+returns = price_df.pct_change()           # 各股日報酬
+eq_return = returns.mean(axis=1)          # 等權平均日報酬
+index = (1 + eq_return).cumprod() * 100  # 累乘 rebase-100
+```
+- 高價股（如 1000 元）與低價股（如 10 元）等權貢獻，修掉舊版 `build_sector_prices` 的高價主導偏誤。
+
+**P1-2 — 含息一致**
+- 個股：`get_stock_adjusted_close()`（TaiwanStockDividend 自建除息還原，backward-adjusted chain）
+- 基準：TAIEX `TaiwanStockTotalReturnIndex`（全報酬，已含息）
+- 兩邊一致，修掉個股未還原 vs 基準含息的不對稱偏誤。
+
+**P2-1 — 覆蓋誠實**
+- `build_sector_index()` 同時回傳 `n_members` dict（族群每日實際成分數）。
+- 使用者應回報每日實際成分數，不是靜態全行業股數。
+
+### 個股還原口徑（Backward Adjustment）
+
+調整口徑：往前回推法（Backward chain-linked factor）
+- 現金股利 f = close_ex / (close_ex + cash_div)，歷史 close × f
+- 股票股利 f = 1 / (1 + stock_div/1000)，歷史 close × f
+- 多次除息：從最新往最舊累乘，使還原序列在除息日無跳空
+- 無股利資料：回傳原始 close，印出警告（已知偏誤，不拋例外）
+
+### 斷點續取器 fetch_universe.py
+
+```bash
+# 第一次執行（抓前 120 支，撞 402 自動停）
+python fetch_universe.py --batch-limit 120
+
+# 每日續抓（跳過已快取，從剩餘接著）
+python fetch_universe.py --batch-limit 120
+
+# 查進度
+python fetch_universe.py --status
+```
+- 進度存於 `data/fetch_progress.json`
+- HTTP 402 → 優雅停止，印「今天抓了X支，剩Y支，估計N天」
+- 2026-07-21 第一批：抓了 120/1293 支，剩 1173 支，估計還需 ~9.8 天（120支/天）
+
+---
+
 ## 與 XQ / MOFI_XQ 的差異（誠實揭露）
 
-### 已解決（MOFI 公式已還原）
+### 已解決
 - RS-Ratio/RS-Momentum 計算邏輯：與 MOFI 行內 JS 完全一致（EMA 預平滑、差分動能、rollZmom 不減均值、SCALE=1、日頻資料、固定 12 點剛進入）。
-- 詳見 `docs/mofi-xq-rrg-validation.md` 與 `output/before_after_diff.md`。
+- P1-1（高價主導）：改用等權報酬指數。
+- P1-2（含息不一致）：個股用 TaiwanStockDividend 自建還原，基準用 TAIEX TotalReturn。
+- 存活者偏誤：納入 TaiwanStockDelisting 下市股，PIT 成分過濾。
 
 ### 仍不可知
-1. **XQ 精選族群成分與權重**：XQ 的 152 個族群指數是平台私有資料，成分股與加權方式不對外公開。
-   本版本使用 FinMind `industry_category` 等權平均，族群總數（36 vs 152）與組成均不同。
-2. **個股還原值（adj-close）**：FinMind 免費層的 adj-close endpoint 回 400；個股使用未除權息收盤，
-   高股息個股的 RS 相對 MOFI 會低估。基準使用全報酬指數（TaiwanStockTotalReturnIndex）。
-3. **即時數值比對**：MOFI 工具的即時輸出在登入牆後（需 YouTube 會員解鎖碼），
-   演算法邏輯一致，但無法做最終逐點數值驗收。
+1. **前視分類偏誤（2022+ 限制）**：FinMind `industry_category` 只有當前快照，無歷史版本。
+   2021 年 TWSE 分類改制（新增數位雲端、綠能環保等）前後的分類定義不一致。
+   **回測期建議從 2022-01-01 起**，偏誤相對可控但仍存在，研究報告需誠實揭露。
+   免費替代源不存在；付費選項：TEJ 台灣經濟新報（年費數萬起）。
+2. **上市代理日誤差**：以 TaiwanStockPrice 最早日代理 IPO 日，可能晚幾個交易日。
+   對月度 RRG 輪動影響可接受。
+3. **XQ 精選族群成分與權重**：XQ 的 152 個族群指數成分股不對外公開，
+   本版本使用 FinMind `industry_category` 分類（36 個產業），族群定義不同。
+4. **即時數值比對**：MOFI 工具輸出在登入牆後，演算法邏輯一致但無法做逐點數值驗收。
 
 ---
 
@@ -114,11 +177,14 @@ python -m pytest test_rrg.py -v
 
 ```
 rrg-taiwan/
-├── rrg.py            # Core math: rs_ratio, rs_momentum, classify_quadrant, just_entered_leading
-├── data_fetch.py     # FinMind API client + parquet cache layer
-├── run_rrg.py        # Main runner: CLI args → data → CSV + PNG
-├── test_rrg.py       # 16 smoke tests (all pass)
-├── data/             # Parquet cache (never committed)
-├── output/           # CSV + PNG outputs
-└── README.md         # This file
+├── rrg.py              # Core math: rs_ratio, rs_momentum, classify_quadrant, just_entered_leading
+├── data_fetch.py       # FinMind API client + parquet cache + get_stock_adjusted_close + build_sector_index
+├── universe.py         # Universe builder (TaiwanStockInfo + TaiwanStockDelisting)
+├── fetch_universe.py   # Resumable batch fetcher with HTTP 402 graceful stop
+├── run_rrg.py          # Main runner: CLI args → data → CSV + PNG
+├── test_rrg.py         # 28 formula tests (all pass)
+├── test_data_layer.py  # 11 data layer tests: P1-1 equal-weight, P1-adj no-gap, PIT exclusion
+├── data/               # Parquet cache + universe.parquet + fetch_progress.json
+├── output/             # CSV + PNG outputs
+└── README.md           # This file
 ```
