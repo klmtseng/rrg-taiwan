@@ -2,18 +2,19 @@
 run_rrg.py — Main runner: fetch data → compute RRG → output CSV + PNG.
 
 Usage:
-    python run_rrg.py [--period 120] [--lookback 10] [--start 2022-01-01]
-                      [--benchmark TAIEX] [--tail 8] [--force-refresh]
+    python run_rrg.py [--period 120] [--start 2021-01-01]
+                      [--benchmark TAIEX] [--tail 30] [--force-refresh]
 
 Outputs (written to output/):
     rrg_snapshot_<date>.csv  — full sector snapshot
     rrg_<date>.png           — RRG scatter with trailing path
 
-XQ parameter equivalents:
-    period=120  (JdK window, XQ uses 120-day)
-    lookback=10 (「剛進入」look-back)
-    benchmark   (加權指數 = TAIEX)
-    weekly      (XQ is weekly; we work in daily then resample to weekly)
+MOFI parameter equivalents (2026-07-21 formula alignment):
+    period=120   (日頻 120-day window; MOFI default)
+    momp=30      (derived from MOMP table: 120→30 days)
+    SCALE=1      (no multiplication; MOFI 100 + z)
+    daily data   (NO weekly resampling; MOFI uses daily)
+    benchmark    (加權指數含息 = TAIEX TotalReturn)
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from data_fetch import (
     get_benchmark,
     get_stock_info,
 )
-from rrg import classify_quadrant, compute_rrg_series, just_entered_leading
+from rrg import classify_quadrant, compute_rrg_series, just_entered_leading, MOMP
 
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -53,16 +54,7 @@ QUADRANT_COLORS = {
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Weekly resampling
-# ─────────────────────────────────────────────────────────────────────────────
-
-def to_weekly(s: pd.Series) -> pd.Series:
-    """Resample daily close to weekly (last trading day of each week)."""
-    return s.resample("W").last().dropna()
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# CSV output
+# CSV output  (daily data — no weekly resampling per MOFI formula)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_snapshot(
@@ -75,10 +67,8 @@ def build_snapshot(
     """Compute RRG for each sector and return a snapshot DataFrame."""
     rows = []
     for sector, prices in sector_prices.items():
-        w_prices = to_weekly(prices)
-        w_bench = to_weekly(benchmark)
-
-        df = compute_rrg_series(w_prices, w_bench, period=period, lookback=lookback)
+        # MOFI uses daily data — no resampling
+        df = compute_rrg_series(prices, benchmark, period=period, lookback=lookback)
         df = df[df.index <= as_of_date]
         if df.empty:
             continue
@@ -124,10 +114,8 @@ def plot_rrg(
     ax.fill_between([70, 100], [100, 100], [130, 130], color="#3498db", alpha=0.06)
 
     for sector, prices in sector_prices.items():
-        w_prices = to_weekly(prices)
-        w_bench = to_weekly(benchmark)
-
-        df = compute_rrg_series(w_prices, w_bench, period=period, lookback=lookback)
+        # MOFI uses daily data — no resampling
+        df = compute_rrg_series(prices, benchmark, period=period, lookback=lookback)
         df = df[df.index <= as_of_date].dropna(subset=["rs_ratio", "rs_momentum"])
         if len(df) < 2:
             continue
@@ -192,26 +180,25 @@ def plot_rrg(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Taiwan RRG — sector rotation snapshot")
+    parser = argparse.ArgumentParser(description="Taiwan RRG — sector rotation snapshot (MOFI formula)")
     parser.add_argument("--period", type=int, default=120,
-                        help="JdK RS-Ratio window in weeks (default 120 = ~120 weeks ≈ XQ param)")
-    parser.add_argument("--lookback", type=int, default=10,
-                        help="'Just entered leading' look-back in weeks (default 10)")
+                        help="RS-Ratio window in trading DAYS (default 120; MOFI default)")
     parser.add_argument("--start", default="2021-01-01",
                         help="Data start date (YYYY-MM-DD, default 2021-01-01)")
-    parser.add_argument("--tail", type=int, default=8,
-                        help="Number of trailing weeks to show in plot (default 8)")
+    parser.add_argument("--tail", type=int, default=30,
+                        help="Number of trailing days to show in plot (default 30)")
     parser.add_argument("--force-refresh", action="store_true",
                         help="Ignore parquet cache and re-fetch from FinMind")
     parser.add_argument("--max-stocks", type=int, default=15,
                         help="Max stocks per sector to fetch (default 15; free tier safe)")
     args = parser.parse_args()
 
+    momp = MOMP.get(args.period, max(1, args.period // 4))
     as_of_date = pd.Timestamp(date.today())
     today_str = date.today().strftime("%Y-%m-%d")
 
-    print("=== Taiwan RRG Runner ===")
-    print(f"Period: {args.period} weeks | Lookback: {args.lookback} weeks | As-of: {today_str}")
+    print("=== Taiwan RRG Runner (MOFI formula, daily data) ===")
+    print(f"Period: {args.period} days | momp: {momp} days | As-of: {today_str}")
     print()
 
     # 1. Benchmark
@@ -241,7 +228,7 @@ def main() -> None:
 
     # 4. RRG snapshot
     print("[4/4] Computing RRG …")
-    snap = build_snapshot(sector_prices, benchmark, args.period, args.lookback, as_of_date)
+    snap = build_snapshot(sector_prices, benchmark, args.period, lookback=12, as_of_date=as_of_date)
 
     # Add stock count
     for idx, row in snap.iterrows():
@@ -256,8 +243,8 @@ def main() -> None:
 
     # PNG
     png_path = plot_rrg(
-        sector_prices, benchmark, args.period, args.lookback,
-        as_of_date, tail_weeks=args.tail
+        sector_prices, benchmark, args.period, lookback=12,
+        as_of_date=as_of_date, tail_weeks=args.tail
     )
     print(f"  PNG → {png_path}")
 

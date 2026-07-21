@@ -24,41 +24,46 @@ This is a proxy index — not market-cap weighted, and excludes stocks with spar
 
 ---
 
-## RS Formula Adopted (JdK mainstream variant)
+## RS Formula Adopted — MOFI 還原版（2026-07-21）
 
-XQ's exact formula is private/encrypted, so we implement the most widely published
-open-source JdK RS-Ratio definition:
+從 mofiinvestment.com/tools/project_rx/ 行內 JS 完整還原（作者自注「與 rrg_export.xs 完全相同」）。
 
 ```
-RS        = close_target / close_benchmark          # raw relative strength
-RS_SMA    = rolling_mean(RS, window=period)
-RS_STD    = rolling_std(RS,  window=period, ddof=1)
-z         = (RS - RS_SMA) / RS_STD                 # z-score, zero-centred
-RS_Ratio  = z × SCALE + 100                        # SCALE = 2.0
+# 輸入: rs = close_target / close_benchmark (TAIEX 全報酬基準)
+# 資料頻率: 日線 (MOFI 使用日頻，period=120 = 120 個交易日)
 
-RS_Momentum = same procedure applied to RS_Ratio series
+MOMP = {20:5, 60:15, 120:30, 240:60}  # 動能回看日數表
+
+# ① EMA 預平滑
+k = 2 / (period + 1)
+ema[0] = rs[0]; ema[i] = rs[i]*k + ema[i-1]*(1-k)
+
+# ② RS-Ratio (rollZ)
+RS_Ratio[i] = 100 + (ema[i] - mean(ema[i-n+1..i])) / std_sample(ema[i-n+1..i])
+
+# ③ 動能差分 (momp = MOMP[period] 日)
+chg[i] = RS_Ratio[i] - RS_Ratio[i - momp]
+
+# ④ RS-Momentum (rollZmom，分子不減均值)
+RS_Momentum[i] = 100 + chg[i] / std_sample(chg[i-n+1..i])
+
+# ⑤ 剛進入領先：最後 12 點、起點 x<100、現在 x>=100 且 y>=100
 ```
 
-**Why SCALE=2?**  
-The JdK RS-Ratio is defined so that ±1 standard deviation maps to approximately ±2 points
-around the 100 centre-line. This is the most common convention in open-source implementations
-(referenced by Investopedia's RRG explainer, StockCharts community, and Julius de Kempenaer's
-original webinars). XQ's internal scale constant is unknown.
-
-**Weekly resampling:** Following XQ's weekly time-frame, daily prices are resampled to
-weekly (last trading day of each week) before computing RS.
+**關鍵：SCALE=1**（直接 100+z，MOFI 原始行為）；**資料是日線**，period=120 是 120 個交易日窗。
 
 ---
 
-## Parameter Mapping to XQ
+## Parameter Mapping to MOFI
 
-| XQ Parameter | Value | Our Equivalent |
+| 參數 | 值 | 說明 |
 |---|---|---|
-| 週期 (period) | 120 日 | `--period 120` (weeks after resample) |
-| 剛進入回看 | 10 天 | `--lookback 10` (weeks) |
-| 基準 | 加權指數 | `TaiwanStockTotalReturnIndex / TAIEX` |
-| 時間框架 | 週線 | Weekly resample (`W-FRI`) |
-| 用還原值 | 是 | Partial: benchmark uses total-return; individual stocks use unadjusted close (adj-close unavailable free tier) |
+| period | 120 日 | `--period 120`（MOFI 預設） |
+| momp | 30 日 | 由 MOMP 表查詢，120→30 |
+| 基準 | 加權指數含息 | `TaiwanStockTotalReturnIndex / TAIEX` |
+| 時間框架 | 日線 | 無 resample（MOFI 使用日頻） |
+| 剛進入回看 | 固定 12 點 | MOFI JS 硬編碼 tailLen=12 |
+| 用還原值 | 是（部分） | 基準用全報酬指數；個股用未除權息（免費層無 adj-close） |
 
 ---
 
@@ -68,16 +73,16 @@ weekly (last trading day of each week) before computing RS.
 # Activate venv
 source /home/ai-mac/Desktop/AI_MAC/Q_Fin/.venv/bin/activate
 
-# Full run with defaults (XQ-equivalent params)
+# Full run with MOFI defaults (period=120 days, daily data)
 python run_rrg.py
 
-# Custom params
-python run_rrg.py --period 120 --lookback 10 --start 2021-01-01 --max-stocks 15
+# Custom period (e.g. 60-day short-term)
+python run_rrg.py --period 60 --start 2021-01-01 --max-stocks 15
 
 # Force re-fetch (ignore parquet cache)
 python run_rrg.py --force-refresh
 
-# Run smoke tests
+# Run tests (28 cases including MOFI formula verification)
 python -m pytest test_rrg.py -v
 ```
 
@@ -89,28 +94,19 @@ python -m pytest test_rrg.py -v
 
 ---
 
-## Known and Suspected Differences from XQ / MOFI_XQ
+## 與 XQ / MOFI_XQ 的差異（誠實揭露）
 
-### Certain differences
-1. **Sector constituents unknown**: XQ's "精選族群" uses a curated list (reportedly ~152 symbols/groups).
-   We use `TaiwanStockInfo.industry_category` TWSE groupings — different count and membership.
-2. **Price adjustment**: XQ uses 還原值 (dividend-adjusted) for individual stocks. We cannot get
-   adj-close on the free FinMind tier. Benchmark uses total-return index (includes dividends), which
-   is partially correct. Individual stock RS will drift from XQ's for high-dividend names.
-3. **Equal-weight vs. unknown weighting**: XQ's group index construction method is private.
-   We use equal-weight averaging. Market-cap weight would differ significantly (TSMC dominance in semi).
-4. **Scale constant**: XQ's SCALE value in the z-score → RS-Ratio mapping is unknown. We use 2.0.
-   If XQ uses a different scale (e.g. 3.0 or 1.0), the ±100 spread will differ but the relative ranking
-   and quadrant assignments remain the same.
+### 已解決（MOFI 公式已還原）
+- RS-Ratio/RS-Momentum 計算邏輯：與 MOFI 行內 JS 完全一致（EMA 預平滑、差分動能、rollZmom 不減均值、SCALE=1、日頻資料、固定 12 點剛進入）。
+- 詳見 `docs/mofi-xq-rrg-validation.md` 與 `output/before_after_diff.md`。
 
-### Probably similar
-- Quadrant definition (>100 / <100 on both axes) — this is the universal RRG convention.
-- "Just entered" logic (was outside Q1, now inside Q1 within lookback window).
-- Weekly time-frame and use of TAIEX as benchmark.
-
-### Cannot verify without XQ source
-- Whether XQ uses a moving-window z-score or ratio-to-SMA normalization.
-- Exact period interpretation (120 = trading days? calendar days? weeks?).
+### 仍不可知
+1. **XQ 精選族群成分與權重**：XQ 的 152 個族群指數是平台私有資料，成分股與加權方式不對外公開。
+   本版本使用 FinMind `industry_category` 等權平均，族群總數（36 vs 152）與組成均不同。
+2. **個股還原值（adj-close）**：FinMind 免費層的 adj-close endpoint 回 400；個股使用未除權息收盤，
+   高股息個股的 RS 相對 MOFI 會低估。基準使用全報酬指數（TaiwanStockTotalReturnIndex）。
+3. **即時數值比對**：MOFI 工具的即時輸出在登入牆後（需 YouTube 會員解鎖碼），
+   演算法邏輯一致，但無法做最終逐點數值驗收。
 
 ---
 
