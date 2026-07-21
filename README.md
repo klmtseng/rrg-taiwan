@@ -173,6 +173,47 @@ python fetch_universe.py --status
 
 ---
 
+## Backtest Engine (`backtest.py`)
+
+RRG sector rotation backtest — lookahead-safe, PIT-correct, with honest short-sample disclosure.
+
+```bash
+# Smoke test (partial universe — NOT for publication)
+python backtest.py --smoke --rebalance M --hold leading --cost-bps 44
+
+# Full run (after fetch_universe.py completes full 1293-stock universe)
+python backtest.py --rebalance M --hold leading --cost-bps 44
+python backtest.py --rebalance W --hold topN --n 3 --cost-bps 44
+python backtest.py --rebalance M --hold just_entered --no-cash-when-empty
+
+# Run backtest tests (lookahead + cost + return + empty portfolio)
+python -m pytest test_backtest.py -v
+```
+
+### Key design decisions
+
+| Concern | Decision | Rationale |
+|---|---|---|
+| Execution timing | T+1 close (signal at T) | No lookahead; symmetric entry/exit |
+| Return compounding | Simple returns, prod(1+r) chain | Additive across equal-weight legs; no log/simple mixing bias |
+| Cost model | cost_bps per leg (buy + sell) | Taiwan: 0.1425% brokerage + 0.3% STT on sell ≈ 44bps default |
+| Empty portfolio | --cash-when-empty (default) or benchmark | Explicit control; no silent cash drag |
+| Lookahead test | Mutate post-pivot data, verify pre-pivot NAV unchanged | Embedded `run_lookahead_test()` callable from tests |
+| Short sample | 2022-01-01+ only (forward-looking classification bias) | Disclosed in summary + metrics JSON |
+
+### Outputs (per run)
+
+```
+output/backtest_<params>.csv          — equity curve vs TAIEX benchmark
+output/backtest_<params>.png          — chart (watermarked SMOKE TEST if partial universe)
+output/backtest_<params>_metrics.json — CAGR, vol, Sharpe, MaxDD, Calmar, IR, etc.
+```
+
+**Official results pending: run `python fetch_universe.py` until 1293/1293 stocks complete,
+then re-run `python backtest.py` without `--smoke`.**
+
+---
+
 ## File Structure
 
 ```
@@ -182,9 +223,11 @@ rrg-taiwan/
 ├── universe.py         # Universe builder (TaiwanStockInfo + TaiwanStockDelisting)
 ├── fetch_universe.py   # Resumable batch fetcher with HTTP 402 graceful stop
 ├── run_rrg.py          # Main runner: CLI args → data → CSV + PNG
+├── backtest.py         # Backtest engine — lookahead-safe, PIT, cost model, metrics
 ├── test_rrg.py         # 28 formula tests (all pass)
 ├── test_data_layer.py  # 11 data layer tests: P1-1 equal-weight, P1-adj no-gap, PIT exclusion
+├── test_backtest.py    # 16 backtest tests: lookahead × 3, cost × 3, return × 3, empty × 4, calendar × 3
 ├── data/               # Parquet cache + universe.parquet + fetch_progress.json
-├── output/             # CSV + PNG outputs
+├── output/             # CSV + PNG + metrics JSON outputs
 └── README.md           # This file
 ```
